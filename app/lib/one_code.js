@@ -56,19 +56,251 @@ function route_OneMap(Point, Point, movement_var [walk, cycle, drive, pt]) {
 
 
  */
-const api_calls = require('api_calls.js');
-const turf = require('@turf/turf');
-const elev = require('elevation.js');
+var turf = require('@turf/turf');
+var polyline = require('@mapbox/polyline');
+var request = require("request");
 
-/*
 
+//------------------------------- INTERNAL SERVER CALLS TO ONEMAP ---------------------------------------------------//
+function routeReq (start, end, mode) {
+    var start_point = start;
+    var end_point = end;
+    var mode = mode;
+
+    var route_options = {
+        method: "GET",
+        url: "http://onemap.duckdns.org/onemap/route",
+        qs: {
+            start: start_point,
+            end: end_point,
+            routeType: mode
+        }
+    };
+    var parsed_result = {};
+    request(route_options, function(err, response, body) {
+        if (err) throw new Error(err);
+        console.log(body);
+        var result = JSON.parse(body);
+
+        function featuregeom(featurejson) {
+            return {
+                "type": "LineString",
+                "coordinates": polyline.decode(featurejson["route_geometry"]),
+                "properties": {
+                    "route_instructions": featurejson["route_instructions"],
+                    "route_name": featurejson["route_name"],
+                    "route_summary": featurejson["route_summary"]
+                }
+            }
+        }
+
+        parsed_result["main"] = turf.feature(featuregeom(result));
+        parsed_result["alternative"] = [];
+        if (result["alternativeroute"]) {
+            for (var i = 0; i < result["alternativeroute"].length; i++) {
+                parsed_result["alternative"][i] = turf.feature(featuregeom(result["alternativeroute"][i]))
+            }
+        }
+        console.log(parsed_result);
+    });
+
+    return parsed_result;
+}
+
+function searchReq (searchVal) {
+
+    var search_options = {
+        method: "GET",
+        url: "http://onemap.duckdns.org/search",
+        qs: {
+            searchVal: searchVal,
+            getAddrDetails: "Y",
+            returnGeom: "N"
+        }
+    };
+    var array_of_features = [];
+    request(search_options, function(err, response, body) {
+        if (err) throw new Error(err);
+        console.log(body);
+        var result = JSON.parse(data);
+
+
+        function featurepoint(pointjson) {
+            return {
+                "type": "Point",
+                "coordinates": turf.Point(pointjson["LONGITUDE"], pointjson["LATITUDE"]),
+                "properties": {
+                    "name": pointjson["SEARCHVAL"],
+                    "address": pointjson["ADDRESS"]
+                }
+            }
+        }
+
+        for (var i = 0; i < result["results"].length; i++) {
+            array_of_features[i] = turf.feature(featurepoint(result["results"][i]))
+        }
+        console.log(array_of_features);
+    });
+
+    return array_of_features;
+}
+//--------------------------------------------------------------------------------------------------------------------//
+
+//---------------------------------------- ELEVATION & DIFFICULTY FUNCTIONS ------------------------------------------//
+var elevation = require('./data/elevation_SGP');
+var origin = [103.6, 1.16];
+var pixel_size = 0.0002; // Pixels are squares
+/**
+ * Converts a GeoJSON point to a pixel based on the
+ * Singapore elevation map from NASA's data. Coordinates
+ * are snapped to the bottom left of each pixel.
+ * Assumes given point is within the map, otherwise UB
+ *
+ * @param p 	point (long, lat)
+ * @return 		Pos of corresponding pixel in 0-indexed 2D array
  */
+function pointToPixel(p){
+    // return [Math.floor((p.coordinates[0] - origin[0])/pixel_size),
+    //     Math.floor((p.coordinates[1] - origin[1])/pixel_size)];
+    return [Math.floor((p[0] - origin[0])/pixel_size),
+        Math.floor((p[1] - origin[1])/pixel_size)];
+}
+
+function lonlatToPixel(pair) {
+    return [Math.floor((pair[0] - origin[0])/pixel_size),
+        Math.floor((pair[1] - origin[1])/pixel_size)];
+}
+
+/**
+ * Obtains the elevation of a given point by querying
+ * the database
+ *
+ * @param p 	point
+ * @return 		Elevation of point, in metres
+ */
+
+function getElevation(p){
+    var pixelLoc = pointToPixel(p);
+    // console.log(pixelLoc);
+    //queryDBElevation(pixelLoc[0], pixelLoc[1]);
+    return elevation[pixelLoc[0]][pixelLoc[1]];
+}
+
+function getElevationFromCoords(pair) {
+    var pixelcoords = lonlatToPixel(pair);
+    return elevation[pixelcoords[0]][pixelcoords[1]];
+}
+
+
+
+
+/**
+ * Extract the climbs from a route. A climb is stored as
+ * a tuple of (<start>, <end>), where each marker consists
+ * of geographical data in the form (<point>, <elevation>)
+ *
+ * @param route 	A line of points, representing the route
+ * @return 			An array of climbs along the route
+ */
+function getClimbs(route){
+    var elevations = route.map(getElevationFromCoords);
+    var step_size = 1; // Define sampling rate
+    // Initialize
+    var climbs = [];
+    var climb_start = 0;
+    var work_done = 0;
+    var climbing = false;
+    for(var i=step_size, len=route.length; i < len; i+=step_size){
+        if(climbing && elevations[climb_start] <= elevations[i]){
+            // Climb ended, record it
+            climbing = false;
+            climbs.push([[route[climb_start], elevations[climb_start]],
+                [route[i], elevations[i]]]);
+        } else if(!climbing && elevations[i] > elevations[i-step_size]){
+            // Start a climb
+            climbing = true;
+            climb_start = i-step_size;
+        }
+    }
+    return climbs;
+}
+
+// Define the difficulties
+var level = [[0.25,0.25], [0.5,0.5], [1,1]];
+
+/**
+ * Gets the difficulty of a climb.
+ *
+ * The intuition is that every climb requires a
+ * sustained effort over time, and thus can be
+ * represented by a point on the <Time>/<Power> graph.
+ * The maximum time a human can sustain a particular
+ * level of effort can be approximated by the
+ * curve: <Time> = k/<Power> + c
+ * This curve shifts out with increasing athletic
+ * ability.
+ * <Time> = <dist> / <a constant>
+ * <grade> = <rise> / <dist>
+ * <Power> = <grade> * <a constant>
+ *
+ * Therefore we can consider <dist> = k/<grade> + c
+ * and define 3 difficulty regions by calibrating the
+ * constants k and c
+ * 		Lvl 1: k = 1, c = 1
+ *		Lvl 2: k = 2, c = 2
+ *		Lvl 3: k = 3, c = 3
+ *
+ * A climb (i.e. a (<grade>, <dist>) point) bounded
+ * by the difficulty curve and the axes is considered
+ * suitable for that level of difficulty.
+ * The difficulty of said climb will be the closest
+ * suitable difficulty.
+ *
+ * Source: https://www.wired.com/2013/03/whats-the-steepest-gradient-for-a-road-bike/
+ *
+ * @param climb 	The climb to analyse
+ * @return 			The difficulty of the climb [1-5]
+ */
+function getClimbDifficulty(climb){
+    //turfjs distance is in km
+    var dist = turf.distance(turf.point(climb[0][0]), turf.point(climb[1][0]), "kilometers");
+    var grade = (climb[1][1] - climb[0][1]) / dist;
+    var maxLevel = level.length;
+    for(var i = 0; i < maxLevel; i++){
+        //Within difficulty i+1?
+        if(dist <= level[i][0] / grade + level[i][1]){
+            return i+1;
+        }
+    }
+    // Off the charts difficulty, return highest difficulty
+    return maxLevel;
+}
+
+/**
+ * Returns the difficulty of a route
+ *
+ * @param route 	A line
+ * @return 			The difficulty level of the route
+ */
+function getRouteDifficulty(route){
+    var climbs = getClimbs(route);
+    // console.log(climbs);
+    if (climbs.length === 0) {
+        return 1;
+    } else {
+        return Math.max(...climbs.map(getClimbDifficulty));
+    }
+}
+//--------------------------------------------------------------------------------------------------------------------//
+
+//---------------------------------------- GEOOBJECTS PROCESSING------------------------------------------------------//
+
 
 var testpoint = turf.point([103.7349, 1.3572]);
 // Datasets
-var pcn_access_points = bb_pcn_access_points;
-var pcn = bb_pcn;
-var national_parks = bb_parks;
+var pcn_access_points = require('./data/bb_pcn_access_points.json');
+var pcn = require('./data/bb_pcn.json');
+var national_parks = require('./data/bb_parks.json');
 
 
 //Helper Functions
@@ -148,7 +380,7 @@ function getRoutesfromEntryPoints(entry_pts) {
 function appendDifficultytoRoutes(routesArray) {
     for (var i = 0; i < routesArray.length; i++) {
         var route = routesArray[i]["features"][0];
-        var difficulty = elev.getRouteDifficulty(route["geometry"]["coordinates"]);
+        var difficulty = getRouteDifficulty(route["geometry"]["coordinates"]);
         route["difficulty"] = difficulty;
         console.log(route["difficulty"]);
     }
@@ -209,8 +441,8 @@ function connectRoutes(start_pt, end_pt, mode, route_array) {
         var route_end_pt = route_array[i]["features"][2];
         var route_coords = route_array[i]["features"][0]["geometry"]["coordinates"];
 
-        var starting_route_coords = (api_calls.routeReq(start_pt, route_start_pt, mode)).main;
-        var ending_route_coords = (api_calls.routeReq(end_pt, route_end_pt, mode)).main;
+        var starting_route_coords = (routeReq(start_pt, route_start_pt, mode)).main;
+        var ending_route_coords = (routeReq(end_pt, route_end_pt, mode)).main;
         route_coords = starting_route_coords.concat(route_coords, ending_route_coords);
 
     }
@@ -309,6 +541,7 @@ function getFeaturesBbox(bbox) {
     return mergeFeatureCollections(feat_col_arr);
 }
 
+//--------------------------------------------------------------------------------------------------------------------//
 // MAIN API HERE ------------------------------------------------------------------------------------------------------>
 function getFeaturesonReq(mode, start_point, end_point, distance, difficulty) {
     var startPoint = turf.point(start_point);

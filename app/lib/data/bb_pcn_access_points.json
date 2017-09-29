@@ -1,7 +1,4 @@
-var bb_pcn_access_points =
-
-    {
-        "type": "FeatureCollection",
+{"type": "FeatureCollection",
         "features":
             [{
                 "geometry": {"type": "Point", "coordinates": [103.748285359527, 1.35246122593113]},
@@ -436,4 +433,4 @@ var bb_pcn_access_points =
                 },
                 "id": "kml_200"
             }]
-    }
+}

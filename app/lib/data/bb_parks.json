@@ -1,5 +1,4 @@
-var bb_parks = {
-    "type": "FeatureCollection",
+{"type": "FeatureCollection",
     "features": [
         {
             "type": "Feature",

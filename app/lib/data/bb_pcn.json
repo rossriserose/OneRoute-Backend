@@ -1,5 +1,4 @@
-var bb_pcn = {
-    "type": "FeatureCollection",
+{"type": "FeatureCollection",
     "features": [{
         "geometry": {
             "type": "LineString",
