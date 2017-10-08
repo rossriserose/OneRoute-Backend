@@ -34,7 +34,7 @@ function routeReq(start, end, mode) {
     }
 
     return async().then(function (body) {
-
+        
         var result = JSON.parse(body);
 
         function feature_from_api(featurejson) {
@@ -633,16 +633,14 @@ function get_dijkstra_routes(start_node, end_node, distance, node_pairs) {
         }
     }
       dijkstra_helper([], [start_node, "start"], node_pairs, 0, distance);
-      console.log(possible_routes.length);
       var best_routes = [];
-      console.log(max_pcn_count);
       for(var i = 0; i < possible_routes.length; i++) {
  //         console.log(possible_routes[i][1]);
           if(possible_routes[i][1] === max_pcn_count - 1) {
               best_routes.push(possible_routes[i][0]);
           }
       }
-      console.log(best_routes.length);
+      //console.log(best_routes.length);
       return best_routes.map( function (currentValue, index) {
                         return [[start_node, "start"]].concat(currentValue);
                         });
@@ -659,30 +657,62 @@ function get_dijkstra_routes(start_node, end_node, distance, node_pairs) {
  */
 
 
-function dijkstra_route(start, end, dist) {
-    if (dist <= turf.distance(start, end)) {
+function dijkstra_route(mode, start_point, end_point, distance, difficulty) {
+    var start = turf.point(start_point);
+    var end = turf.point(end_point);
+    if (distance <= turf.distance(start, end)) {
         return false;
     } else {
         var midpoint = turf.midpoint(start, end);
-        var area_of_interest = regionofInterest(midpoint, dist);
+        var area_of_interest = regionofInterest(midpoint, distance / 2);
         var EntryPoints = getPointsinROI(area_of_interest, pcn_access_points);
         var PCNRoutes = getRoutesinROI(area_of_interest, pcn);
         var annotatedEntryPoints = appendRouteID(EntryPoints, PCNRoutes);
-        return get_dijkstra_routes(start, end, dist, annotatedEntryPoints);
+        var best_routes = get_dijkstra_routes(start, end, distance, annotatedEntryPoints);
+        return connect_node_array(best_routes, mode, PCNRoutes)
+               .then(appendDifficultytoRoutes)
+               .then(appendDistancetoRoutes)
+               .then(function (x) {
+                      console.log(x[0].features[0].difficulty);
+                      return filterbyDifficulty(difficulty, x);
+                })
+               .then(function (x) {
+                      return filterbyDistance(distance, x);
+                });
     }
 }
-console.log(dijkstra_route(turf.point([103.747994,1.3633776]), turf.point([103.752586,1.3516006]), 2));
+//console.log(dijkstra_route("walk", [103.747994,1.3633776], [103.752586,1.3516006], 2, 3));
 
 //TODO: WRITE FUNCTION OUT
-function connect_node_array(array_of_node_array) {
+function connect_node_array(array_of_node_array, mode, PCNroutes) {
    var first_route = array_of_node_array[0];
+   var connected_coords = [];
    for (var i = 0; i < first_route.length - 1; i++) {
        current_node = first_route[i];
        next_node = first_route[i+1];
        //if same pcn
-       if (next_node[1] === 1) {
+       if (next_node[1] !== "not_connected" && next_node[1] !== "end") {
+	  //connect_by_pcn_of_id
+          turf.featureEach(PCNroutes, function (currentRoute, index) {
+                    if (currentRoute.id === next_node[1]) {
+                         var sliced_route = turf.lineSlice(current_node[0], next_node[0], currentRoute);
+                         connected_coords[i] = isSamePoint(turf.point(turf.getCoords(sliced_route)[0]), current_node[0]) ? turf.getCoords(sliced_route) : turf.getCoords(sliced_route).slice().reverse();
+       		    }
+          });
+       } else {
+             var current_coords = turf.getCoord(current_node[0]);
+             var next_coords = turf.getCoord(next_node[0]);
+             connected_coords[i] = routeReq(current_coords, next_coords, mode).then( function(x) { return turf.getCoords(x["main"]);});
        }
-}
+   }
+
+   return Promise.all(connected_coords).then(function (res) {
+        var full_coords = [];
+	for (var i = 0; i < res.length; i++) {
+             full_coords = full_coords.concat(res[i]);
+        }
+        return [turf.featureCollection([turf.lineString(full_coords)])];
+   });
 }
 
    /*
@@ -697,7 +727,7 @@ function connect_node_array(array_of_node_array) {
         )
     )
      */
-}
+
 
 /*
 set of points as circle around both start and end, diameter as radius
@@ -726,7 +756,8 @@ exports.get_features = function (req, res) {
     var sp_array = JSON.parse("[" + start_point + "]");
     var ep_array = JSON.parse("[" + end_point + "]");
 
-    getFeaturesonReq(mode, sp_array, ep_array, distance, difficulty).then(function (result) {
+//    getFeaturesonReq(mode, sp_array, ep_array, distance, difficulty).then(function (result) {
+    dijkstra_route(mode, sp_array, ep_array, distance, difficulty).then(function (result) {
         console.log(result);
         res.send(result);
     }).catch(function (err) {
