@@ -12,7 +12,3 @@ Routing Service
  - end: same as start 
  - dist: distance in km (integers)
  - diff: difficulty level ranging from 1 to 3 (integers)
-
-
-# Credits
-Phua Tai Da John, Tay Yu Jia, Foo Guo Wei, Ng Shao Hui
